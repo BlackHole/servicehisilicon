@@ -57,8 +57,9 @@ namespace
  * Probe the source before constructing the service and only select the
  * proprietary player when a TrueHD or DTS stream is actually present, and
  * the user has not asked for that codec to be transcoded (see
- * transcodingWanted()).  For all other sources the original OpenBH
- * eServiceMP3 implementation is used.
+ * transcodingWanted()).  All other sources go to the normal player of 4097
+ * services: the built in FFPlayer (5002) where enigma2 uses it for them,
+ * otherwise the original OpenBH eServiceMP3.
  */
 std::string toLower(std::string value)
 {
@@ -145,13 +146,39 @@ int discovererStreamKind(GstDiscovererStreamInfo *stream, std::string &codec_out
  * The HiSilicon player passes TrueHD and DTS through untouched, but cannot
  * transcode them.  When the user has asked for a codec to be transcoded
  * (Dolby Digital or Dolby Digital Plus, for receivers that cannot decode it),
- * a source with that codec is left to eServiceMP3, which does the transcoding.
+ * a source with that codec is left to the normal player (FFPlayer or
+ * eServiceMP3), which does the transcoding.
  */
 bool transcodingWanted(int kind)
 {
 	const char *key = kind == hisiTrueHD ? "config.av.truehd_playback" : "config.av.dts_playback";
 	const std::string value = eConfigManager::getConfigValue(key);
 	return !value.empty() && value != "off";
+}
+
+/*
+ * Whether the source is a network stream that is not worth a probe.  IPTV does
+ * not carry TrueHD or DTS, and the probe is a connection of its own, which a
+ * provider that allows only one may refuse or count.  So a network source is
+ * only probed when its URL names a media file that can hold these codecs.
+ */
+bool isIPTVStream(const std::string &path)
+{
+	static const char *files[] = { ".mkv", ".mka", ".mp4", ".m4v", ".mov", ".m2ts", ".mts", ".avi", ".vob" };
+
+	const size_t scheme = path.find("://");
+	if (path[0] == '/' || scheme == std::string::npos || path.compare(0, scheme, "file") == 0)
+		return false;
+
+	const std::string url = toLower(path.substr(0, path.find_first_of("?#")));
+	const size_t slash = url.rfind('/');
+	const size_t dot = url.rfind('.');
+	if (slash < scheme + 3 || dot == std::string::npos || dot < slash)
+		return true; /* no file name, or one without extension */
+	for (const char *ext : files)
+		if (url.compare(dot, std::string::npos, ext) == 0)
+			return false;
+	return true;
 }
 
 /* the TrueHD/DTS codecs (hisiTrueHD | hisiDTS) found in the source */
@@ -191,6 +218,9 @@ int sourceHisiliconCodecs(const eServiceReference &ref, std::string &codec)
 		}
 	}
 
+	if (isIPTVStream(path))
+		return hisiNone;
+
 	GError *error = NULL;
 	GstDiscoverer *discoverer = gst_discoverer_new(3 * GST_SECOND, &error);
 	if (!discoverer)
@@ -226,7 +256,7 @@ int sourceHisiliconCodecs(const eServiceReference &ref, std::string &codec)
 
 	if (error)
 	{
-		eDebug("[eServiceHisilicon] TrueHD/DTS probe failed for '%s': %s; falling back to eServiceMP3",
+		eDebug("[eServiceHisilicon] TrueHD/DTS probe failed for '%s': %s; using the normal player",
 			path.c_str(), error->message);
 		g_error_free(error);
 	}
@@ -542,9 +572,35 @@ std::string scanHttpForDTSProfile(const std::string &ref_path)
 	return ctx.scan.profile();
 }
 
+/* the previous player may still be letting go of the decoder: the FFPlayer is a
+ * process of its own, and enigma2 does not wait for its end when it is stopped
+ * (it is killed after 2.5 s at the latest) */
+int openDecoder(const char *path)
+{
+	int waited = 0;
+	int fd;
+	while ((fd = ::open(path, O_RDWR | O_CLOEXEC)) < 0 && errno == EBUSY && waited < 3000)
+	{
+		usleep(20000);
+		waited += 20;
+	}
+	if (fd < 0)
+		eDebug("[eServiceHisilicon] cannot open %s after %d ms: %m", path, waited);
+	else if (waited)
+		eDebug("[eServiceHisilicon] waited %d ms for %s", waited, path);
+	return fd;
 }
 
+const int ffplayerId = 0x138A; /* 5002, eServiceFactoryExt3::id */
+
+}
+
+/* lib/service/serviceext3.cpp of enigma2.  Not from serviceext3.h: that needs
+ * a header which enigma2 does not install. */
+extern bool ext3ServiceAvailable();
+
 eServiceFactoryHisilicon::eServiceFactoryHisilicon()
+	: m_use_ffplayer(false), m_in_ffplayer(false)
 {
 	ePtr<eServiceCenter> sc;
 
@@ -598,6 +654,14 @@ eServiceFactoryHisilicon::eServiceFactoryHisilicon()
 		extensions.push_back("wtv");
 		sc->removeServiceFactory(0x1001); /* servicemp3 */
 		sc->addServiceFactory(eServiceFactoryHisilicon::id, this, extensions);
+
+		/* With the FFPlayer enigma2 redirects 4097 services to it before any
+		 * factory is asked (ext3TakeOverServiceMP3), so this one would never
+		 * see them.  Take them back, play() hands on what is not for us. */
+		m_use_ffplayer = ext3ServiceAvailable();
+		if (m_use_ffplayer)
+			sc->redirectPlayback(eServiceFactoryHisilicon::id, eServiceFactoryHisilicon::id);
+		eDebug("[eServiceHisilicon] HiSilicon player for TrueHD/DTS, %s for everything else", normalPlayer());
 	}
 
 	m_service_info = new eStaticServiceHisiliconInfo();
@@ -609,25 +673,65 @@ eServiceFactoryHisilicon::~eServiceFactoryHisilicon()
 
 	eServiceCenter::getPrivInstance(sc);
 	if (sc)
+	{
+		if (m_use_ffplayer)
+			sc->redirectPlayback(eServiceFactoryHisilicon::id, ffplayerId);
 		sc->removeServiceFactory(eServiceFactoryHisilicon::id);
+	}
 }
 
 DEFINE_REF(eServiceFactoryHisilicon)
+
+const char *eServiceFactoryHisilicon::normalPlayer() const
+{
+	return m_use_ffplayer ? "FFPlayer" : "OpenBH eServiceMP3";
+}
+
+/* The FFPlayer plays or records this 4097 reference.  The redirection is put
+ * back for the one call instead of changing the type of the reference to 5002:
+ * the service reports its reference, and the stored audio and subtitle tracks
+ * and the EPG are found by it. */
+template<class T>
+RESULT eServiceFactoryHisilicon::withFFPlayer(RESULT (eServiceCenter::*func)(const eServiceReference &, ePtr<T> &), const eServiceReference &ref, ePtr<T> &ptr)
+{
+	ePtr<eServiceCenter> sc;
+
+	ptr = 0;
+	eServiceCenter::getPrivInstance(sc);
+	/* already redirected: there is no FFPlayer and enigma2 came back to us */
+	if (!sc || m_in_ffplayer)
+		return -1;
+	m_in_ffplayer = true;
+	sc->redirectPlayback(eServiceFactoryHisilicon::id, ffplayerId);
+	RESULT res = ((*sc).*func)(ref, ptr);
+	sc->redirectPlayback(eServiceFactoryHisilicon::id, eServiceFactoryHisilicon::id);
+	m_in_ffplayer = false;
+	return res;
+}
+
+/* the player of everything that is not TrueHD/DTS passthrough */
+RESULT eServiceFactoryHisilicon::playNormal(const eServiceReference &ref, ePtr<iPlayableService> &ptr)
+{
+	if (m_use_ffplayer)
+		return withFFPlayer(&eServiceCenter::play, ref, ptr);
+	ptr = new eServiceMP3(ref);
+	return 0;
+}
 
 	// iServiceHandler
 RESULT eServiceFactoryHisilicon::play(const eServiceReference &ref, ePtr<iPlayableService> &ptr)
 {
 	std::string codec;
 	const int kinds = sourceHisiliconCodecs(ref, codec);
-	/* A track set to be transcoded needs eServiceMP3.  It also takes the
+	/* A track set to be transcoded needs the normal player.  It also takes the
 	 * whole source when other tracks would pass through, as the player
 	 * cannot be changed when the user switches tracks. */
 	const bool transcode = ((kinds & hisiTrueHD) && transcodingWanted(hisiTrueHD)) ||
 		((kinds & hisiDTS) && transcodingWanted(hisiDTS));
 	if (kinds != hisiNone && transcode)
 	{
-		eDebug("[eServiceHisilicon] TrueHD/DTS detected (%s), set to be transcoded - using OpenBH eServiceMP3", codec.c_str());
-		ptr = new eServiceMP3(ref);
+		eDebug("[eServiceHisilicon] TrueHD/DTS detected (%s), set to be transcoded - using %s", codec.c_str(), normalPlayer());
+		return playNormal(ref, ptr);
 	}
 	else if (kinds != hisiNone)
 	{
@@ -641,14 +745,16 @@ RESULT eServiceFactoryHisilicon::play(const eServiceReference &ref, ePtr<iPlayab
 	}
 	else
 	{
-		eDebug("[eServiceHisilicon] no TrueHD/DTS detected - using OpenBH eServiceMP3");
-		ptr = new eServiceMP3(ref);
+		eDebug("[eServiceHisilicon] no TrueHD/DTS detected - using %s", normalPlayer());
+		return playNormal(ref, ptr);
 	}
 	return 0;
 }
 
 RESULT eServiceFactoryHisilicon::record(const eServiceReference &ref, ePtr<iRecordableService> &ptr)
 {
+	if (m_use_ffplayer)
+		return withFFPlayer(&eServiceCenter::record, ref, ptr);
 	ptr=0;
 	return -1;
 }
@@ -1371,8 +1477,8 @@ eServiceHisilicon::eServiceHisilicon(eServiceReference ref):
 	m_sn_netlink = eSocketNotifier::create(eApp, netlink_socket, eSocketNotifier::Read);
 	CONNECT(m_sn_netlink->activated, eServiceHisilicon::netlink_event);
 
-	m_audio_fd = ::open("/dev/dvb/adapter0/audio0", O_RDWR | O_CLOEXEC);
-	m_video_fd = ::open("/dev/dvb/adapter0/video0", O_RDWR | O_CLOEXEC);
+	m_audio_fd = openDecoder("/dev/dvb/adapter0/audio0");
+	m_video_fd = openDecoder("/dev/dvb/adapter0/video0");
 	m_sn = eSocketNotifier::create(eApp, m_video_fd, eSocketNotifier::Priority);
 	CONNECT(m_sn->activated, eServiceHisilicon::video_event);
 
