@@ -154,41 +154,112 @@ bool transcodingWanted()
 	return !value.empty() && value != "off";
 }
 
-/*
- * Whether the source is a network stream that is not worth a probe.  IPTV does
- * not carry TrueHD, and the probe is a connection of its own, which a
- * provider that allows only one may refuse or count.  So a network source is
- * only probed when its URL names a media file that can hold TrueHD.
- */
-bool isIPTVStream(const std::string &path)
+/* a media file that can hold TrueHD, by the extension at the end of the name */
+bool isTrueHDContainer(const std::string &name)
 {
 	static const char *files[] = { ".mkv", ".mka", ".mp4", ".m4v", ".mov", ".m2ts", ".mts" };
 
+	const size_t dot = name.rfind('.');
+	if (dot != std::string::npos)
+		for (const char *ext : files)
+			if (name.compare(dot, std::string::npos, ext) == 0)
+				return true;
+	return false;
+}
+
+/*
+ * Whether the source is a network stream that is not worth a probe.  IPTV does
+ * not carry TrueHD, and the probe is a connection of its own, which a provider
+ * that allows only one may refuse or count.  So a network source is only
+ * probed when its URL names a media file that can hold TrueHD: /film.mkv, or
+ * in a parameter when the path itself has no extension, /play/<id>?ext=.mkv
+ */
+bool isIPTVStream(const std::string &path)
+{
 	const size_t scheme = path.find("://");
 	if (path[0] == '/' || scheme == std::string::npos || path.compare(0, scheme, "file") == 0)
 		return false;
 
-	const std::string url = toLower(path.substr(0, path.find_first_of("?#")));
-	const size_t slash = url.rfind('/');
-	const size_t dot = url.rfind('.');
-	if (slash < scheme + 3 || dot == std::string::npos || dot < slash)
-		return true; /* no file name, or one without extension */
-	for (const char *ext : files)
-		if (url.compare(dot, std::string::npos, ext) == 0)
+	const std::string url = toLower(path.substr(0, path.find('#')));
+	size_t query = url.find('?');
+	const std::string location = url.substr(0, query);
+	const std::string name = location.substr(location.rfind('/') + 1);
+	if (name.find('.') != std::string::npos || location.rfind('/') < scheme + 3)
+		return !isTrueHDContainer(name);
+
+	while (query != std::string::npos)
+	{
+		const size_t start = query + 1;
+		query = url.find('&', start);
+		if (isTrueHDContainer(url.substr(start, query == std::string::npos ? query : query - start)))
 			return false;
+	}
 	return true;
+}
+
+/*
+ * Request a stream the way the player will: with the headers that follow the
+ * url (url#Header=Value&Header=Value), the user agent of the settings, and any
+ * certificate.  A server may refuse a request that lacks them.
+ */
+void setupHttpSource(GstElement *src, const std::string &headers)
+{
+	std::string useragent = "Enigma2 HbbTV/1.1.1 (+PVR+RTSP+DL;OpenViX;;;)";
+	if (eConfigManager::getConfigBoolValue("config.mediaplayer.useAlternateUserAgent"))
+		useragent = eConfigManager::getConfigValue("config.mediaplayer.alternateUserAgent");
+
+	GstStructure *extra = gst_structure_new_empty("extra-headers");
+	size_t start = 0;
+	while (start < headers.size())
+	{
+		size_t end = headers.find('&', start);
+		if (end == std::string::npos)
+			end = headers.size();
+		const std::string field = headers.substr(start, end - start);
+		const size_t eq = field.find('=');
+		if (eq != std::string::npos && eq > 0)
+		{
+			const std::string name = field.substr(0, eq);
+			const std::string value = field.substr(eq + 1);
+			if (!g_ascii_strcasecmp(name.c_str(), "User-Agent"))
+				useragent = value;
+			else
+				gst_structure_set(extra, name.c_str(), G_TYPE_STRING, value.c_str(), NULL);
+		}
+		start = end + 1;
+	}
+
+	GObjectClass *klass = G_OBJECT_GET_CLASS(src);
+	if (g_object_class_find_property(klass, "user-agent"))
+		g_object_set(src, "user-agent", useragent.c_str(), NULL);
+	if (gst_structure_n_fields(extra) > 0 && g_object_class_find_property(klass, "extra-headers"))
+		g_object_set(src, "extra-headers", extra, NULL);
+	if (g_object_class_find_property(klass, "ssl-strict"))
+		g_object_set(src, "ssl-strict", FALSE, NULL);
+	if (g_object_class_find_property(klass, "timeout"))
+		g_object_set(src, "timeout", 5, NULL);
+	gst_structure_free(extra);
+}
+
+void probeSourceSetup(GstDiscoverer *, GstElement *src, gpointer user_data)
+{
+	setupHttpSource(src, *static_cast<const std::string*>(user_data));
 }
 
 /* the TrueHD/DTS codecs (hisiTrueHD | hisiDTS) found in the source */
 int sourceHisiliconCodecs(const eServiceReference &ref, std::string &codec)
 {
 	std::string path = ref.path;
+	std::string headers;
 
 	/* servicehisilicon uses #... for HTTP headers and &suburi=... for an
 	 * external subtitle. Neither belongs to the URI passed to discoverer. */
 	size_t pos = path.find('#');
 	if (pos != std::string::npos && (path.compare(0, 4, "http") == 0 || path.compare(0, 4, "rtsp") == 0))
+	{
+		headers = path.substr(pos + 1);
 		path.erase(pos);
+	}
 	pos = path.find("&suburi=");
 	if (pos != std::string::npos)
 		path.erase(pos);
@@ -228,6 +299,8 @@ int sourceHisiliconCodecs(const eServiceReference &ref, std::string &codec)
 			g_error_free(error);
 		return hisiNone;
 	}
+
+	g_signal_connect(discoverer, "source-setup", G_CALLBACK(probeSourceSetup), &headers);
 
 	gchar *uri_alloc = NULL;
 	const gchar *uri = path.c_str();
@@ -494,41 +567,7 @@ std::string scanHttpForDTSProfile(const std::string &ref_path)
 	}
 	g_object_set(sink, "sync", FALSE, NULL);
 
-	std::string useragent = "Enigma2 HbbTV/1.1.1 (+PVR+RTSP+DL;OpenViX;;;)";
-	if (eConfigManager::getConfigBoolValue("config.mediaplayer.useAlternateUserAgent"))
-		useragent = eConfigManager::getConfigValue("config.mediaplayer.alternateUserAgent");
-
-	GstStructure *extra = gst_structure_new_empty("extra-headers");
-	size_t start = 0;
-	while (start < headers.size())
-	{
-		size_t end = headers.find('&', start);
-		if (end == std::string::npos)
-			end = headers.size();
-		const std::string field = headers.substr(start, end - start);
-		const size_t eq = field.find('=');
-		if (eq != std::string::npos && eq > 0)
-		{
-			const std::string name = field.substr(0, eq);
-			const std::string value = field.substr(eq + 1);
-			if (!g_ascii_strcasecmp(name.c_str(), "User-Agent"))
-				useragent = value;
-			else
-				gst_structure_set(extra, name.c_str(), G_TYPE_STRING, value.c_str(), NULL);
-		}
-		start = end + 1;
-	}
-
-	GObjectClass *klass = G_OBJECT_GET_CLASS(src);
-	if (g_object_class_find_property(klass, "user-agent"))
-		g_object_set(src, "user-agent", useragent.c_str(), NULL);
-	if (gst_structure_n_fields(extra) > 0 && g_object_class_find_property(klass, "extra-headers"))
-		g_object_set(src, "extra-headers", extra, NULL);
-	if (g_object_class_find_property(klass, "ssl-strict"))
-		g_object_set(src, "ssl-strict", FALSE, NULL);
-	if (g_object_class_find_property(klass, "timeout"))
-		g_object_set(src, "timeout", 5, NULL);
-	gst_structure_free(extra);
+	setupHttpSource(src, headers);
 
 	HttpDTSScan ctx;
 	ctx.bytes = 0;
@@ -590,6 +629,14 @@ int openDecoder(const char *path)
 }
 
 const int ffplayerId = 0x138A; /* 5002, eServiceFactoryExt3::id */
+
+/* who plays and records 4097 and 5002 services: the FFPlayer, or this factory */
+void redirectToFFPlayer(eServiceCenter *sc, bool ffplayer)
+{
+	const int to = ffplayer ? ffplayerId : (int)eServiceFactoryHisilicon::id;
+	sc->redirectPlayback(eServiceFactoryHisilicon::id, to);
+	sc->redirectPlayback(ffplayerId, to);
+}
 
 }
 
@@ -655,10 +702,12 @@ eServiceFactoryHisilicon::eServiceFactoryHisilicon()
 
 		/* With the FFPlayer enigma2 redirects 4097 services to it before any
 		 * factory is asked (ext3TakeOverServiceMP3), so this one would never
-		 * see them.  Take them back, play() hands on what is not for us. */
+		 * see them.  Take them back, and the 5002 services of the FFPlayer
+		 * itself too: it cannot pass TrueHD through, whichever type is used.
+		 * play() hands on what is not for us. */
 		m_use_ffplayer = ext3ServiceAvailable();
 		if (m_use_ffplayer)
-			sc->redirectPlayback(eServiceFactoryHisilicon::id, eServiceFactoryHisilicon::id);
+			redirectToFFPlayer(sc, false);
 		eDebug("[eServiceHisilicon] HiSilicon player for TrueHD, %s for everything else", normalPlayer());
 	}
 
@@ -673,7 +722,7 @@ eServiceFactoryHisilicon::~eServiceFactoryHisilicon()
 	if (sc)
 	{
 		if (m_use_ffplayer)
-			sc->redirectPlayback(eServiceFactoryHisilicon::id, ffplayerId);
+			redirectToFFPlayer(sc, true);
 		sc->removeServiceFactory(eServiceFactoryHisilicon::id);
 	}
 }
@@ -685,8 +734,8 @@ const char *eServiceFactoryHisilicon::normalPlayer() const
 	return m_use_ffplayer ? "FFPlayer" : "OpenBH eServiceMP3";
 }
 
-/* The FFPlayer plays or records this 4097 reference.  The redirection is put
- * back for the one call instead of changing the type of the reference to 5002:
+/* The FFPlayer plays or records this reference.  The redirection is put
+ * back for the one call instead of changing the type of a 4097 reference:
  * the service reports its reference, and the stored audio and subtitle tracks
  * and the EPG are found by it. */
 template<class T>
@@ -700,9 +749,9 @@ RESULT eServiceFactoryHisilicon::withFFPlayer(RESULT (eServiceCenter::*func)(con
 	if (!sc || m_in_ffplayer)
 		return -1;
 	m_in_ffplayer = true;
-	sc->redirectPlayback(eServiceFactoryHisilicon::id, ffplayerId);
+	redirectToFFPlayer(sc, true);
 	RESULT res = ((*sc).*func)(ref, ptr);
-	sc->redirectPlayback(eServiceFactoryHisilicon::id, eServiceFactoryHisilicon::id);
+	redirectToFFPlayer(sc, false);
 	m_in_ffplayer = false;
 	return res;
 }
