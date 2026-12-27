@@ -12,6 +12,7 @@
 
 #include "hisilicon.h"
 
+class eServiceCenter;
 class eStaticServiceHisiliconInfo;
 
 class eServiceFactoryHisilicon: public iServiceHandler
@@ -30,6 +31,11 @@ public:
 	RESULT offlineOperations(const eServiceReference &, ePtr<iServiceOfflineOperations> &ptr);
 private:
 	ePtr<eStaticServiceHisiliconInfo> m_service_info;
+	bool m_use_ffplayer; /* 4097 services are played by the built in FFPlayer, not by eServiceMP3 */
+	bool m_in_ffplayer;
+	const char *normalPlayer() const;
+	RESULT playNormal(const eServiceReference &ref, ePtr<iPlayableService> &ptr);
+	template<class T> RESULT withFFPlayer(RESULT (eServiceCenter::*func)(const eServiceReference &, ePtr<T> &), const eServiceReference &ref, ePtr<T> &ptr);
 };
 
 class eStaticServiceHisiliconInfo: public iStaticServiceInformation
